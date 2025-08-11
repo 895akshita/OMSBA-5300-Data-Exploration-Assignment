@@ -1,0 +1,11 @@
+OLS estimation, Dep. Var.: mean_index_std
+Observations: 222,846
+Standard-errors: Clustered (schname) 
+                Estimate Std. Error   t value  Pr(>|t|)    
+(Intercept)     0.037472   0.002674  14.01605 < 2.2e-16 ***
+post           -0.199903   0.014292 -13.98751 < 2.2e-16 ***
+high_earn       0.011849   0.004389   2.69985 0.0070195 ** 
+post:high_earn -0.063551   0.023473  -2.70743 0.0068618 ** 
+---
+Signif. codes:  0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1
+RMSE: 0.749566   Adj. R2: 0.014298

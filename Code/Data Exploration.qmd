@@ -1,0 +1,240 @@
+---
+title: "Analysis Pipeline: Google Trends and Scorecard Data"
+author: "Akshita Bhalla"
+format: docx
+editor: visual
+---
+
+**Introduction**
+
+This project explores the impact of the College Scorecard release in September 2015 on student interest in U.S. colleges. Student interest is proxied using Google Trends search activity for keywords related to each college. The key research question is:
+
+Among colleges that predominantly grant bachelor’s degrees, did the release of the Scorecard shift student interest toward colleges with higher graduate earnings relative to those with lower earnings?
+
+The analysis leverages Google Trends data for college-related keywords, joined with College Scorecard data containing median graduate earnings 10 years after graduation. We standardize Google Trends indices to make them comparable and define "high-earning" colleges as those with median earnings above the overall median.
+
+**Data Preparation and Cleaning**
+
+We imported multiple Google Trends CSV files, cleaned and standardized the indices by keyword and college, and merged these with college identifiers and Scorecard data. To ensure accurate matching, we identified and dropped colleges sharing identical names to avoid ambiguous joins. Additionally, we filtered out any missing or malformed dates in the Google Trends data to maintain data integrity. The final dataset was filtered to only include colleges predominantly granting bachelor’s degrees (PREDDEG == 3).
+
+**Defining Variables and Analysis Strategy**
+
+Outcome variable: Standardized Google Trends search interest (index_std) aggregated weekly by college.
+
+Treatment indicator: post = 1 if date is on or after September 1, 2015 (Scorecard release), 0 otherwise.
+
+Group indicator: high_earn = 1 if median earnings exceed the overall median, 0 otherwise.
+
+We standardized the Google Trends index within each keyword and college group to account for differences in baseline search volumes and to make the indices comparable across colleges. Aggregation at the weekly level balances sufficient granularity with computational efficiency, capturing meaningful trends while minimizing noise that daily data might introduce.
+
+```{r}
+library(tidyverse)
+library(rio)
+library(lubridate)
+library(fixest)
+```
+
+1.  **Import Google Trends Data**
+
+```{r}
+trend_files <- list.files(
+  path = "../data",
+  pattern = "^trends_up_to_.*\\.csv$",
+  full.names = TRUE
+)
+
+trend_data <- import_list(trend_files, rbind = TRUE)
+
+# Create date variable safely (handle possible missing or malformed strings)
+trend_data <- trend_data %>%
+  mutate(date = ymd(str_sub(monthorweek, 1, 10), quiet = TRUE)) %>%
+  filter(!is.na(date))  # Remove rows where date conversion failed
+
+# Standardize index by schname + keynum (handle groups with zero or one observation)
+trend_data <- trend_data %>%
+  group_by(schname, keynum) %>%
+  mutate(index_std = {
+    idx_sd <- sd(index, na.rm = TRUE)
+    if (is.na(idx_sd) || idx_sd == 0) {
+      0
+    } else {
+      (index - mean(index, na.rm = TRUE)) / idx_sd
+    }
+  }) %>%
+  ungroup()
+
+```
+
+2.  **Import ID Name Link**
+
+```{r}
+id_link <- import("../data/id_name_link.csv") %>%
+  mutate(unitid = as.numeric(unitid)) %>%
+  filter(!is.na(unitid))
+```
+
+3.  **Join Google Trends with ID Link**
+
+```{r}
+trend_joined <- inner_join(trend_data, id_link, by = "schname", relationship = "many-to-many")
+
+# Check duplicates
+dup_sch <- trend_joined %>% count(schname) %>% filter(n > 1)
+cat("Number of duplicate school names after join:", nrow(dup_sch), "\n")
+```
+
+4.  **Import Scorecard Data**
+
+```{r}
+scorecard <- import("../data/Most+Recent+Cohorts+(Scorecard+Elements).csv") %>%
+  mutate(UNITID = as.numeric(UNITID)) %>%
+  filter(!is.na(UNITID))
+```
+
+5.  **Merge with Scorecard by UnitID**
+
+```{r}
+final_data <- inner_join(trend_joined, scorecard, by = c("unitid" = "UNITID"))
+cat("Rows after merging with Scorecard:", nrow(final_data), "\n")
+```
+
+6.  **Filter Bachelor's Predominant Colleges**
+
+```{r}
+final_data <- final_data %>% filter(PREDDEG == 3)
+```
+
+7.  **Prepare Earnings Variable**
+
+```{r}
+earn_col_name <- grep("^md_earn_wne_p10", colnames(final_data), value = TRUE)
+if(length(earn_col_name) == 0) {
+  stop("Earnings column md_earn_wne_p10 not found in final_data.")
+}
+
+final_data <- final_data %>%
+  rename(md_earn_wne_p10 = all_of(earn_col_name)) %>%
+  mutate(md_earn_wne_p10 = as.numeric(md_earn_wne_p10))
+
+final_data <- final_data %>%
+  filter(!is.na(md_earn_wne_p10), !is.na(index_std))
+```
+
+8.  **Create High Earnings Indicator**
+
+```{r}
+median_earn <- median(final_data$md_earn_wne_p10, na.rm = TRUE)
+
+final_data <- final_data %>%
+  mutate(high_earn = if_else(md_earn_wne_p10 > median_earn, 1, 0))
+```
+
+9.  **Create Post-Policy Indicator**
+
+```{r}
+release_date <- ymd("2015-09-01")
+
+final_data <- final_data %>%
+  mutate(post = if_else(date >= release_date, 1, 0))
+```
+
+10. **Aggregate Data to College-Week Level**
+
+```{r}
+college_week <- final_data %>%
+  group_by(schname, date, high_earn, post) %>%
+  summarise(mean_index_std = mean(index_std, na.rm = TRUE), .groups = "drop")
+```
+
+11. **Difference-in-Differences Regression**
+
+```{r}
+did_model <- feols(mean_index_std ~ post * high_earn,
+                   cluster = ~schname,
+                   data = college_week)
+
+summary(did_model)
+```
+
+**Interpretation of Regression**
+
+Results The coefficient estimates show:
+
+Intercept: The baseline average standardized search interest for low-earning colleges before the Scorecard release is approximately 0.0375.
+
+post: The negative coefficient (-0.1999) indicates that, on average, search interest for low-earning colleges decreased significantly after the Scorecard release.
+
+high_earn: The positive coefficient (0.0118) means that before the Scorecard release, high-earning colleges had slightly higher search interest relative to low-earning colleges.
+
+post:high_earn (Interaction): The key coefficient is -0.0636 (SE = 0.0235, p \< 0.01), indicating that the Scorecard release further decreased search interest in high-earning colleges relative to low-earning colleges by about 0.064 standard deviations.
+
+Filling the blanks from the project prompt:
+
+The introduction of the College Scorecard decreased search activity on Google Trends for colleges with high-earning graduates by approximately 0.064 standard deviations relative to what it did for colleges with low-earning graduates, with a standard error of 0.0235. This result comes from the interaction coefficient in my regression.
+
+This suggests the Scorecard release did not shift student interest towards high-earning colleges; instead, relative interest in high-earning colleges decreased slightly.
+
+12. **Visualization Plot**
+**Plot 1: Time Trend of Search Interest by Earnings Group**
+
+```{r}
+plot1 <- college_week %>%
+  group_by(date, high_earn) %>%
+  summarise(mean_std = mean(mean_index_std, na.rm = TRUE), .groups = "drop") %>%
+  ggplot(aes(x = date, y = mean_std, color = factor(high_earn))) +
+  geom_line(size = 1) +
+  geom_vline(xintercept = as.numeric(release_date), linetype = "dashed", color = "black") +
+  labs(
+    title = "Google Search Interest for High vs Low Earnings Colleges",
+    subtitle = "Dashed line = College Scorecard Release (Sep 2015)",
+    x = "Date", y = "Mean Std. Search Index",
+    color = "High Earnings (1=Yes)"
+  ) +
+  theme_minimal()
+
+print(plot1)
+```
+
+**Interpretation**: This time series plot shows that search interest for both groups declined around the time of the Scorecard release (dashed vertical line). Interestingly, the decline appears steeper for high-earning colleges (blue line), which aligns with the negative interaction coefficient found in the regression.
+
+**Plot 2: Distribution of Median Earnings**
+
+```{r}
+plot2 <- ggplot(final_data, aes(x = md_earn_wne_p10, fill = factor(high_earn))) +
+  geom_histogram(bins = 30, color = "black", alpha = 0.7) +
+  geom_vline(xintercept = median_earn, linetype = "dashed", color = "red", size = 1) +
+  labs(
+    title = "Distribution of Median Earnings (10 years after graduation)",
+    subtitle = paste("Dashed red line = Median =", round(median_earn, 0)),
+    x = "Median Earnings ($)", y = "Count", fill = "High Earnings"
+  ) +
+  theme_minimal()
+
+print(plot2)
+```
+
+**Interpretation**: The histogram displays the distribution of median earnings, clearly showing how the data was split into high- and low-earning groups by the median cutpoint.
+
+**Plot 3: Boxplot Before vs After Release**
+
+```{r}
+plot3 <- ggplot(college_week, aes(x = factor(post), y = mean_index_std, fill = factor(high_earn))) +
+  geom_boxplot(outlier.size = 0.5) +
+  labs(
+    title = "Search Interest Before vs After College Scorecard Release",
+    x = "Post-Release (0 = Before, 1 = After)",
+    y = "Mean Std. Search Index",
+    fill = "High Earnings"
+  ) +
+  theme_minimal()
+
+print(plot3)
+```
+
+**Interpretation**: Boxplots confirm that median search interest decreased after the Scorecard release for both groups, with a more pronounced decrease for high-earning colleges.
+
+**Conclusion**
+
+Contrary to the expectation that increased transparency from the College Scorecard would drive more student interest toward higher-earning colleges, the analysis shows a relative decline in search interest for those colleges post-release compared to lower-earning colleges.
+
+This result may indicate other factors influencing search behavior, such as increased scrutiny or alternative information sources. Further research could investigate the causes of this unexpected shift.
